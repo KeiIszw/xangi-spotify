@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 2,
+  "id": "xangi-spotify",
+  "displayName": "xangi-spotify",
+  "description": "Lets xangi search Spotify and control playback through the Spotify Web API.",
+  "permissions": [
+    "call the Spotify Web API and Spotify Accounts service over HTTPS",
+    "store the Spotify OAuth token under <workspace>/.xangi-spotify/"
+  ],
+  "version": "0.1.0",
+  "entrypoint": "scripts/xangi-extension",
+  "runtime": { "kind": "managed-http" },
+  "setup": { "instructions": "XANGI_SETUP.md" },
+  "capabilities": [
+    { "id": "spotify.control", "protocol": "http", "healthPath": "/health" }
+  ]
+}
