@@ -11,6 +11,12 @@
   "entrypoint": "scripts/xangi-extension",
   "runtime": { "kind": "managed-http" },
   "setup": { "instructions": "XANGI_SETUP.md" },
+  "update": {
+    "prepare": {
+      "command": "./scripts/prepare-update",
+      "args": []
+    }
+  },
   "capabilities": [
     { "id": "spotify.control", "protocol": "http", "healthPath": "/health" }
   ]

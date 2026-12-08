@@ -1,0 +1,14 @@
+#!/bin/sh
+# xangi の拡張アップデート時（afterSwap）に呼ばれる準備・検証スクリプト。
+# 標準ライブラリのみで動作するため依存インストールは不要。
+# 実行権限の確認と server/runtime.py の構文検査を行い、破損版での起動を防ぐ。
+set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+chmod +x "$repo_dir/scripts/xangi-extension"
+command -v python3 >/dev/null 2>&1 || {
+  echo "python3 is required to run xangi-spotify" >&2
+  exit 1
+}
+exec python3 -m py_compile "$repo_dir/server/runtime.py"
