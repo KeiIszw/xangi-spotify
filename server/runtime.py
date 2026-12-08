@@ -56,7 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from spotify_client import SpotifyClient, SpotifyError  # noqa: E402
 
 EXTENSION_ID = "xangi-spotify"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 STATE_DIR_NAME = ".xangi-spotify"
 # JSON 本文の上限。最大の本文は数十曲の URI 程度なので 64KiB で十分。
 JSON_BODY_MAX_BYTES = 64 * 1024

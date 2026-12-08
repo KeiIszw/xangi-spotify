@@ -43,7 +43,11 @@ xangi tool extension_request --id xangi-spotify --capability spotify.control --p
 
 `xangi extension doctor xangi-spotify` の health で `ready: true`、`authorized: true` を確認します。
 
-## 4. 動作確認
+## 4. 操作スキルの導入
+
+xangi の会話から自然言語で操作したい場合は、同梱の [skills/xs-xangi-spotify/SKILL.md](skills/xs-xangi-spotify/SKILL.md) を、会話が使うワークスペースの `skills/xs-xangi-spotify/SKILL.md` へコピーしてください。同名スキルが既にある場合は、上書き前に内容を比較します。
+
+## 5. 動作確認
 
 ```sh
 xangi tool extension_request --id xangi-spotify --capability spotify.control --path /devices
