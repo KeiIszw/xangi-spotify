@@ -47,6 +47,13 @@ SCOPES = " ".join(
         "user-modify-playback-state",
         "user-read-currently-playing",
         "user-read-recently-played",
+        "playlist-read-private",
+        "playlist-read-collaborative",
+        "playlist-modify-private",
+        "playlist-modify-public",
+        "user-library-read",
+        "user-library-modify",
+        "user-top-read",
     ]
 )
 # 外部 API の待ち時間上限（秒）。再生操作は通常 1 秒未満で返る。
@@ -55,9 +62,22 @@ HTTP_TIMEOUT_SECONDS = 15
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 # Development Mode の検索 limit 上限（2026-02 変更で 50 → 10）。
 SEARCH_LIMIT_MAX = 10
+# Spotify Web API のプレイリスト 1 回あたり追加・削除上限。
+PLAYLIST_ITEMS_BATCH_MAX = 100
+# Spotify Web API（2026-02 移行後）の /me/library 1 回あたり上限。
+LIBRARY_URIS_BATCH_MAX = 40
 SEARCH_TYPES = {"track", "album", "artist", "playlist"}
+TOP_TYPES = {"tracks", "artists"}
+TOP_TIME_RANGES = {"short_term", "medium_term", "long_term"}
+REPEAT_STATES = {"track", "context", "off"}
 # 例: spotify:track:4uLU6hMCjMI75M1A2tKUQC / spotify:playlist:37i9dQZF1DXcBWIGoYBM5M
 SPOTIFY_URI_PATTERN = re.compile(r"^spotify:(track|episode|album|artist|playlist|show):[A-Za-z0-9]{22}$")
+# プレイリストに追加・削除できるアイテムは track または episode のみ。
+PLAYLIST_ITEM_URI_PATTERN = re.compile(r"^spotify:(track|episode):[A-Za-z0-9]{22}$")
+# /me/library で保存・削除できる代表的な URI 種別。
+LIBRARY_URI_PATTERN = re.compile(r"^spotify:(track|album|episode|show|playlist):[A-Za-z0-9]{22}$")
+# プレイリストID（22文字の英数字）または spotify:playlist:<22文字>。
+PLAYLIST_ID_PATTERN = re.compile(r"^(?:spotify:playlist:)?([A-Za-z0-9]{22})$")
 # デバイスIDの例: スマホは40桁の16進、Alexa は "<UUID>_amzn_1" 形式
 # （2026-11-29 実機の /devices で確認）。クエリに入れるので英数字・ハイフン・下線以外を拒否する。
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -121,6 +141,30 @@ def validate_uri(uri: Any) -> str:
     return uri
 
 
+def validate_playlist_item_uri(uri: Any) -> str:
+    """プレイリストへ追加・削除する track / episode の URI を検証する。"""
+    if not isinstance(uri, str) or not PLAYLIST_ITEM_URI_PATTERN.match(uri):
+        raise SpotifyError(f"曲またはエピソードの URI が不正です: {uri!r}（例: spotify:track:<22文字のID>）")
+    return uri
+
+
+def validate_library_uri(uri: Any) -> str:
+    """ライブラリへ保存・削除する URI（track/album/episode/show/playlist）を検証する。"""
+    if not isinstance(uri, str) or not LIBRARY_URI_PATTERN.match(uri):
+        raise SpotifyError(f"ライブラリ対象の URI が不正です: {uri!r}（例: spotify:track:<22文字のID>）")
+    return uri
+
+
+def extract_playlist_id(playlist_id: Any) -> str:
+    """プレイリストID（22文字）または spotify:playlist:<22文字> から ID を取り出す。"""
+    if not isinstance(playlist_id, str):
+        raise SpotifyError("playlist_id が不正です")
+    matched = PLAYLIST_ID_PATTERN.match(playlist_id.strip())
+    if not matched:
+        raise SpotifyError(f"playlist_id が不正です: {playlist_id!r}（22文字のID または spotify:playlist:<ID>）")
+    return matched.group(1)
+
+
 def validate_device_id(device_id: Any) -> str | None:
     """省略可能なデバイスIDを検証する。None/空は None（Spotify が現在のデバイスを使う）。"""
     if device_id in (None, ""):
@@ -156,6 +200,25 @@ def summarize_device(device: dict[str, Any]) -> dict[str, Any]:
         "is_active": device.get("is_active"),
         "volume_percent": device.get("volume_percent"),
         "supports_volume": device.get("supports_volume"),
+    }
+
+
+def summarize_playlist(item: dict[str, Any]) -> dict[str, Any]:
+    """プレイリスト情報を AI が扱いやすい最小 dict に要約する。
+
+    2026-02 移行ガイドで tracks が items へ改名されたため、両方のキーを受け入れる。
+    """
+    items_meta = item.get("items") or item.get("tracks") or {}
+    return {
+        "id": item.get("id"),
+        "uri": item.get("uri"),
+        "name": item.get("name"),
+        "description": item.get("description") or "",
+        "public": item.get("public"),
+        "collaborative": item.get("collaborative"),
+        "owner": (item.get("owner") or {}).get("display_name"),
+        "total_items": items_meta.get("total") if isinstance(items_meta, dict) else None,
+        "url": (item.get("external_urls") or {}).get("spotify"),
     }
 
 
@@ -333,6 +396,8 @@ class SpotifyClient:
             message = "再生中のデバイスがありません。iPhone/Mac などで Spotify アプリを開くか、device_id を指定してください"
         elif reason == "PREMIUM_REQUIRED":
             message = "この操作には Spotify Premium が必要です"
+        elif status == 403 and "scope" in message.lower():
+            message = f"{message}（権限スコープ不足です。/auth/start で再認可してください）"
         raise SpotifyError(f"Spotify: {message}", status=502 if status >= 500 else status, reason=reason)
 
     def player(self) -> dict[str, Any]:
@@ -427,3 +492,171 @@ class SpotifyClient:
         if not target:
             raise SpotifyError("device_id が必要です")
         self.api("PUT", "/me/player", body={"device_ids": [target], "play": bool(play)})
+
+    def set_shuffle(self, state: Any, device_id: str | None = None) -> None:
+        """シャッフル再生をオン/オフする（PUT /me/player/shuffle）。"""
+        if not isinstance(state, bool):
+            raise SpotifyError("state は true または false で指定してください")
+        # Spotify API は小文字の "true" / "false" を要求する。
+        self.api("PUT", "/me/player/shuffle", query={"state": "true" if state else "false", "device_id": validate_device_id(device_id)})
+
+    def set_repeat(self, state: Any, device_id: str | None = None) -> None:
+        """リピートモードを設定する（track / context / off）。"""
+        value = str(state).strip() if isinstance(state, str) else ""
+        if value not in REPEAT_STATES:
+            raise SpotifyError(f"state は {sorted(REPEAT_STATES)} から選んでください")
+        self.api("PUT", "/me/player/repeat", query={"state": value, "device_id": validate_device_id(device_id)})
+
+    def seek(self, position_ms: Any, device_id: str | None = None) -> None:
+        """再生位置を指定ミリ秒へ移動する（PUT /me/player/seek）。"""
+        if isinstance(position_ms, bool):
+            raise SpotifyError("position_ms は 0 以上の整数です")
+        try:
+            pos = int(position_ms)
+        except (TypeError, ValueError) as error:
+            raise SpotifyError("position_ms は 0 以上の整数です") from error
+        if pos < 0:
+            raise SpotifyError("position_ms は 0 以上の整数です")
+        self.api("PUT", "/me/player/seek", query={"position_ms": pos, "device_id": validate_device_id(device_id)})
+
+    # --- ライブラリ・トップ項目（再生デバイス不要） -------------------------
+
+    def library_tracks(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """お気に入りの曲一覧を返す（GET /me/tracks）。limit は 1〜50。"""
+        safe_limit = max(1, min(50, int(limit)))
+        safe_offset = max(0, int(offset))
+        data = self.api("GET", "/me/tracks", query={"limit": safe_limit, "offset": safe_offset}) or {}
+        entries = []
+        for entry in data.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            summary = summarize_track(entry.get("track") if isinstance(entry.get("track"), dict) else None)
+            if summary:
+                entries.append({"added_at": entry.get("added_at"), **summary})
+        return {"items": entries, "total": data.get("total"), "limit": safe_limit, "offset": safe_offset}
+
+    def save_library(self, uris: list[str]) -> dict[str, Any]:
+        """曲・アルバム・プレイリスト等をライブラリに保存する（PUT /me/library）。"""
+        if not isinstance(uris, list) or not uris:
+            raise SpotifyError("uris は 1 件以上の配列が必要です")
+        if len(uris) > LIBRARY_URIS_BATCH_MAX:
+            raise SpotifyError(f"1 回に保存できるのは最大 {LIBRARY_URIS_BATCH_MAX} 件です")
+        validated = [validate_library_uri(uri) for uri in uris]
+        self.api("PUT", "/me/library", query={"uris": ",".join(validated)})
+        return {"ok": True, "saved": len(validated)}
+
+    def remove_library(self, uris: list[str]) -> dict[str, Any]:
+        """曲・アルバム・プレイリスト等をライブラリから削除する（DELETE /me/library）。"""
+        if not isinstance(uris, list) or not uris:
+            raise SpotifyError("uris は 1 件以上の配列が必要です")
+        if len(uris) > LIBRARY_URIS_BATCH_MAX:
+            raise SpotifyError(f"1 回に削除できるのは最大 {LIBRARY_URIS_BATCH_MAX} 件です")
+        validated = [validate_library_uri(uri) for uri in uris]
+        self.api("DELETE", "/me/library", query={"uris": ",".join(validated)})
+        return {"ok": True, "removed": len(validated)}
+
+    def top_items(self, item_type: str = "tracks", time_range: str = "medium_term", limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """よく聴く曲またはアーティストを返す（GET /me/top/{type}）。"""
+        kind = item_type.strip()
+        if kind not in TOP_TYPES:
+            raise SpotifyError(f"type は {sorted(TOP_TYPES)} から選んでください")
+        rng = time_range.strip()
+        if rng not in TOP_TIME_RANGES:
+            raise SpotifyError(f"time_range は {sorted(TOP_TIME_RANGES)} から選んでください")
+        safe_limit = max(1, min(50, int(limit)))
+        safe_offset = max(0, int(offset))
+        data = self.api("GET", f"/me/top/{kind}", query={"time_range": rng, "limit": safe_limit, "offset": safe_offset}) or {}
+        items = []
+        for entry in data.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            if kind == "tracks":
+                summary = summarize_track(entry)
+                if summary:
+                    items.append(summary)
+            else:
+                artist: dict[str, Any] = {"type": "artist", "uri": entry.get("uri"), "name": entry.get("name")}
+                if entry.get("genres"):
+                    artist["genres"] = entry.get("genres")
+                items.append(artist)
+        return {"type": kind, "time_range": rng, "items": items, "total": data.get("total"), "limit": safe_limit, "offset": safe_offset}
+
+    # --- プレイリスト操作（2026-02 移行後の /me/playlists・/items を使用） ---
+
+    def playlists(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """自分のプレイリスト一覧を返す。limit は 1〜50、offset は 0 以上。"""
+        safe_limit = max(1, min(50, int(limit)))
+        safe_offset = max(0, int(offset))
+        data = self.api("GET", "/me/playlists", query={"limit": safe_limit, "offset": safe_offset}) or {}
+        raw_items = data.get("items") or []
+        return {
+            "items": [summarize_playlist(item) for item in raw_items if isinstance(item, dict)],
+            "total": data.get("total"),
+            "limit": safe_limit,
+            "offset": safe_offset,
+        }
+
+    def create_playlist(self, name: str, *, description: str = "", public: bool = False) -> dict[str, Any]:
+        """自分のプレイリストを作成する（POST /me/playlists）。
+
+        個人利用で意図せず公開される事故を防ぐため、public は既定 False（非公開）とする。
+        """
+        clean_name = name.strip()
+        if not clean_name:
+            raise SpotifyError("name が空です")
+        body: dict[str, Any] = {"name": clean_name, "public": bool(public)}
+        if description:
+            body["description"] = description
+        data = self.api("POST", "/me/playlists", body=body) or {}
+        return summarize_playlist(data)
+
+    def playlist_items(self, playlist_id: str, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        """プレイリスト内の曲・エピソード一覧を返す（GET /playlists/{id}/items）。
+
+        2026-02 移行後は所有またはコラボ対象のプレイリストのみ内容が返り、要素キーは item
+        （旧 track との互換のため両方を確認する）。
+        """
+        pid = extract_playlist_id(playlist_id)
+        safe_limit = max(1, min(50, int(limit)))
+        safe_offset = max(0, int(offset))
+        data = self.api("GET", f"/playlists/{pid}/items", query={"limit": safe_limit, "offset": safe_offset}) or {}
+        entries = []
+        for entry in data.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            media = entry.get("item") if isinstance(entry.get("item"), dict) else entry.get("track")
+            summary = summarize_track(media if isinstance(media, dict) else None)
+            if summary:
+                entries.append({"added_at": entry.get("added_at"), **summary})
+        return {"playlist_id": pid, "items": entries, "total": data.get("total"), "limit": safe_limit, "offset": safe_offset}
+
+    def add_playlist_items(self, playlist_id: str, uris: list[str], *, position: int | None = None) -> dict[str, Any]:
+        """プレイリストに曲・エピソードを追加する（POST /playlists/{id}/items）。"""
+        pid = extract_playlist_id(playlist_id)
+        if not isinstance(uris, list) or not uris:
+            raise SpotifyError("uris は 1 件以上の配列が必要です")
+        if len(uris) > PLAYLIST_ITEMS_BATCH_MAX:
+            raise SpotifyError(f"1 回に追加できるのは最大 {PLAYLIST_ITEMS_BATCH_MAX} 件です")
+        validated = [validate_playlist_item_uri(uri) for uri in uris]
+        body: dict[str, Any] = {"uris": validated}
+        if position is not None:
+            pos = int(position)
+            if pos < 0:
+                raise SpotifyError("position は 0 以上の整数です")
+            body["position"] = pos
+        data = self.api("POST", f"/playlists/{pid}/items", body=body) or {}
+        return {"ok": True, "playlist_id": pid, "added": len(validated), "snapshot_id": data.get("snapshot_id")}
+
+    def remove_playlist_items(self, playlist_id: str, uris: list[str], *, snapshot_id: str | None = None) -> dict[str, Any]:
+        """プレイリストから指定 URI の曲・エピソードを削除する（DELETE /playlists/{id}/items）。"""
+        pid = extract_playlist_id(playlist_id)
+        if not isinstance(uris, list) or not uris:
+            raise SpotifyError("uris は 1 件以上の配列が必要です")
+        if len(uris) > PLAYLIST_ITEMS_BATCH_MAX:
+            raise SpotifyError(f"1 回に削除できるのは最大 {PLAYLIST_ITEMS_BATCH_MAX} 件です")
+        validated = [validate_playlist_item_uri(uri) for uri in uris]
+        body: dict[str, Any] = {"items": [{"uri": uri} for uri in validated]}
+        if snapshot_id:
+            body["snapshot_id"] = str(snapshot_id)
+        data = self.api("DELETE", f"/playlists/{pid}/items", body=body) or {}
+        return {"ok": True, "playlist_id": pid, "removed": len(validated), "snapshot_id": data.get("snapshot_id")}

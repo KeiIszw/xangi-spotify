@@ -22,6 +22,8 @@ import spotify_client
 from spotify_client import SpotifyClient, SpotifyError
 
 TRACK_URI = "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+PLAYLIST_ID = "37i9dQZF1DXcBWIGoYBM5M"
+PLAYLIST_URI = f"spotify:playlist:{PLAYLIST_ID}"
 
 
 def make_client(tmp: str, *, authorized: bool = True, expires_in: int = 3600) -> SpotifyClient:
@@ -121,6 +123,224 @@ class ApiTest(unittest.TestCase):
             status, payload = runtime.route(make_client(tmp, authorized=False), "GET", "/player", {}, {})
             self.assertEqual(status, 409)
             self.assertIn("未認可", payload["error"])
+
+    def test_playlists_list_and_create(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            list_body = {
+                "total": 2,
+                "items": [
+                    {
+                        "id": PLAYLIST_ID,
+                        "uri": PLAYLIST_URI,
+                        "name": "Drive",
+                        "description": "Night",
+                        "public": False,
+                        "collaborative": False,
+                        "owner": {"display_name": "kei"},
+                        "items": {"total": 12},
+                        "external_urls": {"spotify": f"https://open.spotify.com/playlist/{PLAYLIST_ID}"},
+                    },
+                    {
+                        "id": "1234567890123456789012",
+                        "uri": "spotify:playlist:1234567890123456789012",
+                        "name": "Legacy",
+                        "tracks": {"total": 3},
+                    },
+                ],
+            }
+            with mock.patch.object(spotify_client, "_http", return_value=(200, list_body, {})) as http:
+                status, payload = runtime.route(client, "GET", "/playlists", {"limit": ["10"], "offset": ["0"]}, {})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/playlists?limit=10&offset=0", http.call_args.args[1])
+            self.assertEqual(payload["items"][0]["total_items"], 12)
+            self.assertEqual(payload["items"][1]["total_items"], 3)
+
+            created_body = {"id": PLAYLIST_ID, "uri": PLAYLIST_URI, "name": "Focus", "public": False, "items": {"total": 0}}
+            with mock.patch.object(spotify_client, "_http", return_value=(201, created_body, {})) as http:
+                status, payload = runtime.route(client, "POST", "/playlists", {}, {"name": "Focus", "description": "Work"})
+            self.assertEqual(status, 200)
+            self.assertEqual(http.call_args.args[0], "POST")
+            self.assertTrue(http.call_args.args[1].endswith("/me/playlists"))
+            sent = json.loads(http.call_args.kwargs["body"].decode())
+            self.assertEqual(sent, {"name": "Focus", "public": False, "description": "Work"})
+            self.assertEqual(payload["id"], PLAYLIST_ID)
+
+            status, _ = runtime.route(client, "POST", "/playlists", {}, {"name": "   "})
+            self.assertEqual(status, 400)
+
+    def test_playlist_items_get_add_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            items_body = {
+                "total": 1,
+                "items": [
+                    {
+                        "added_at": "2026-12-09T00:00:00Z",
+                        "item": {
+                            "type": "track",
+                            "uri": TRACK_URI,
+                            "name": "Song A",
+                            "artists": [{"name": "Artist A"}],
+                            "album": {"name": "Album A"},
+                            "duration_ms": 200000,
+                        },
+                    }
+                ],
+            }
+            with mock.patch.object(spotify_client, "_http", return_value=(200, items_body, {})) as http:
+                status, payload = runtime.route(client, "GET", "/playlists/items", {"playlist_id": [PLAYLIST_URI]}, {})
+            self.assertEqual(status, 200)
+            self.assertIn(f"/playlists/{PLAYLIST_ID}/items", http.call_args.args[1])
+            self.assertEqual(payload["items"][0]["name"], "Song A")
+
+            with mock.patch.object(spotify_client, "_http", return_value=(201, {"snapshot_id": "snap1"}, {})) as http:
+                status, payload = runtime.route(
+                    client,
+                    "POST",
+                    "/playlists/items",
+                    {},
+                    {"playlist_id": PLAYLIST_ID, "uris": [TRACK_URI], "position": 0},
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(http.call_args.args[0], "POST")
+            self.assertTrue(http.call_args.args[1].endswith(f"/playlists/{PLAYLIST_ID}/items"))
+            self.assertEqual(json.loads(http.call_args.kwargs["body"].decode()), {"uris": [TRACK_URI], "position": 0})
+            self.assertEqual(payload["snapshot_id"], "snap1")
+
+            with mock.patch.object(spotify_client, "_http", return_value=(200, {"snapshot_id": "snap2"}, {})) as http:
+                status, payload = runtime.route(
+                    client,
+                    "POST",
+                    "/playlists/items/remove",
+                    {},
+                    {"playlist_id": PLAYLIST_URI, "uris": [TRACK_URI]},
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(http.call_args.args[0], "DELETE")
+            self.assertTrue(http.call_args.args[1].endswith(f"/playlists/{PLAYLIST_ID}/items"))
+            self.assertEqual(json.loads(http.call_args.kwargs["body"].decode()), {"items": [{"uri": TRACK_URI}]})
+            self.assertEqual(payload["removed"], 1)
+
+            # 不正な playlist_id・アルバムURI・空配列は拒否する。
+            status, _ = runtime.route(client, "POST", "/playlists/items", {}, {"playlist_id": "../bad", "uris": [TRACK_URI]})
+            self.assertEqual(status, 400)
+            status, _ = runtime.route(
+                client,
+                "POST",
+                "/playlists/items",
+                {},
+                {"playlist_id": PLAYLIST_ID, "uris": ["spotify:album:4uLU6hMCjMI75M1A2tKUQC"]},
+            )
+            self.assertEqual(status, 400)
+            status, _ = runtime.route(client, "POST", "/playlists/items", {}, {"playlist_id": PLAYLIST_ID, "uris": []})
+            self.assertEqual(status, 400)
+
+    def test_insufficient_scope_hints_reauth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            error_body = {"error": {"status": 403, "message": "Insufficient client scope"}}
+            with mock.patch.object(spotify_client, "_http", return_value=(403, error_body, {})):
+                status, payload = runtime.route(client, "GET", "/playlists", {}, {})
+            self.assertEqual(status, 403)
+            self.assertIn("/auth/start", payload["error"])
+
+    def test_library_tracks_save_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            saved_body = {
+                "total": 1,
+                "items": [
+                    {
+                        "added_at": "2026-12-01T00:00:00Z",
+                        "track": {
+                            "type": "track",
+                            "uri": TRACK_URI,
+                            "name": "Liked Song",
+                            "artists": [{"name": "Artist L"}],
+                            "album": {"name": "Album L"},
+                            "duration_ms": 180000,
+                        },
+                    }
+                ],
+            }
+            with mock.patch.object(spotify_client, "_http", return_value=(200, saved_body, {})) as http:
+                status, payload = runtime.route(client, "GET", "/library/tracks", {"limit": ["5"], "offset": ["0"]}, {})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/tracks?limit=5&offset=0", http.call_args.args[1])
+            self.assertEqual(payload["items"][0]["name"], "Liked Song")
+
+            with mock.patch.object(spotify_client, "_http", return_value=(200, None, {})) as http:
+                status, payload = runtime.route(client, "POST", "/library/save", {}, {"uris": [TRACK_URI, PLAYLIST_URI]})
+            self.assertEqual(status, 200)
+            self.assertEqual(http.call_args.args[0], "PUT")
+            self.assertIn("/me/library?uris=", http.call_args.args[1])
+            self.assertEqual(payload["saved"], 2)
+
+            with mock.patch.object(spotify_client, "_http", return_value=(200, None, {})) as http:
+                status, payload = runtime.route(client, "POST", "/library/remove", {}, {"uris": [TRACK_URI]})
+            self.assertEqual(status, 200)
+            self.assertEqual(http.call_args.args[0], "DELETE")
+            self.assertIn("/me/library?uris=", http.call_args.args[1])
+            self.assertEqual(payload["removed"], 1)
+
+            # artist URI はライブラリ保存対象外として拒否する。
+            status, _ = runtime.route(
+                client,
+                "POST",
+                "/library/save",
+                {},
+                {"uris": ["spotify:artist:4uLU6hMCjMI75M1A2tKUQC"]},
+            )
+            self.assertEqual(status, 400)
+
+    def test_top_items_tracks_and_artists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            tracks_body = {
+                "total": 1,
+                "items": [{"type": "track", "uri": TRACK_URI, "name": "Top Song", "artists": [{"name": "A"}], "album": {"name": "B"}}],
+            }
+            with mock.patch.object(spotify_client, "_http", return_value=(200, tracks_body, {})) as http:
+                status, payload = runtime.route(client, "GET", "/top", {"type": ["tracks"], "time_range": ["short_term"], "limit": ["5"]}, {})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/top/tracks?time_range=short_term&limit=5&offset=0", http.call_args.args[1])
+            self.assertEqual(payload["items"][0]["name"], "Top Song")
+
+            artists_body = {"total": 1, "items": [{"uri": "spotify:artist:4uLU6hMCjMI75M1A2tKUQC", "name": "Top Artist", "genres": ["j-pop"]}]}
+            with mock.patch.object(spotify_client, "_http", return_value=(200, artists_body, {})) as http:
+                status, payload = runtime.route(client, "GET", "/top", {"type": ["artists"], "time_range": ["long_term"]}, {})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/top/artists?time_range=long_term", http.call_args.args[1])
+            self.assertEqual(payload["items"][0]["genres"], ["j-pop"])
+
+            status, _ = runtime.route(client, "GET", "/top", {"type": ["albums"]}, {})
+            self.assertEqual(status, 400)
+            status, _ = runtime.route(client, "GET", "/top", {"time_range": ["weekly"]}, {})
+            self.assertEqual(status, 400)
+
+    def test_shuffle_repeat_and_seek(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = make_client(tmp)
+            with mock.patch.object(spotify_client, "_http", return_value=(204, None, {})) as http:
+                status, _ = runtime.route(client, "POST", "/shuffle", {}, {"state": True})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/player/shuffle?state=true", http.call_args.args[1])
+
+            with mock.patch.object(spotify_client, "_http", return_value=(204, None, {})) as http:
+                status, _ = runtime.route(client, "POST", "/repeat", {}, {"state": "track"})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/player/repeat?state=track", http.call_args.args[1])
+
+            with mock.patch.object(spotify_client, "_http", return_value=(204, None, {})) as http:
+                status, _ = runtime.route(client, "POST", "/seek", {}, {"position_ms": 30000})
+            self.assertEqual(status, 200)
+            self.assertIn("/me/player/seek?position_ms=30000", http.call_args.args[1])
+
+            self.assertEqual(runtime.route(client, "POST", "/shuffle", {}, {"state": "yes"})[0], 400)
+            self.assertEqual(runtime.route(client, "POST", "/repeat", {}, {"state": "all"})[0], 400)
+            self.assertEqual(runtime.route(client, "POST", "/seek", {}, {"position_ms": -1})[0], 400)
+            self.assertEqual(runtime.route(client, "POST", "/seek", {}, {"position_ms": True})[0], 400)
 
 
 class HttpServerTest(unittest.TestCase):

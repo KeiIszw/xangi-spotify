@@ -16,9 +16,21 @@ API（すべて JSON。POST の本文は JSON object）:
     GET  /devices                     操作可能なデバイス
     GET  /search?q=&type=track&limit=5
     GET  /recent?limit=10
+    GET  /library/tracks?limit=20&offset=0
+    POST /library/save             {uris}
+    POST /library/remove           {uris}
+    GET  /top?type=tracks&time_range=medium_term&limit=20&offset=0
+    GET  /playlists?limit=20&offset=0
+    GET  /playlists/items?playlist_id=&limit=50&offset=0
+    POST /playlists                {name, description?, public?}
+    POST /playlists/items          {playlist_id, uris, position?}
+    POST /playlists/items/remove   {playlist_id, uris, snapshot_id?}
     POST /play     {uris? | context_uri?, offset_position?, device_id?}
     POST /pause | /next | /previous   {device_id?}
     POST /volume   {percent, device_id?}
+    POST /shuffle  {state, device_id?}
+    POST /repeat   {state, device_id?}
+    POST /seek     {position_ms, device_id?}
     POST /queue    {uri, device_id?}
     POST /transfer {device_id, play?}
 
@@ -102,7 +114,56 @@ def route(client: SpotifyClient, method: str, path: str, query: dict[str, list[s
                 if not limit.isdigit():
                     raise SpotifyError("limit は整数です")
                 return 200, {"items": client.recent(int(limit))}
+            if path == "/library/tracks":
+                limit = _single(query, "limit", "20")
+                offset = _single(query, "offset", "0")
+                if not limit.isdigit() or not offset.isdigit():
+                    raise SpotifyError("limit と offset は 0 以上の整数です")
+                return 200, client.library_tracks(int(limit), int(offset))
+            if path == "/top":
+                limit = _single(query, "limit", "20")
+                offset = _single(query, "offset", "0")
+                if not limit.isdigit() or not offset.isdigit():
+                    raise SpotifyError("limit と offset は 0 以上の整数です")
+                return 200, client.top_items(
+                    _single(query, "type", "tracks"),
+                    _single(query, "time_range", "medium_term"),
+                    int(limit),
+                    int(offset),
+                )
+            if path == "/playlists":
+                limit = _single(query, "limit", "20")
+                offset = _single(query, "offset", "0")
+                if not limit.isdigit() or not offset.isdigit():
+                    raise SpotifyError("limit と offset は 0 以上の整数です")
+                return 200, client.playlists(int(limit), int(offset))
+            if path == "/playlists/items":
+                limit = _single(query, "limit", "50")
+                offset = _single(query, "offset", "0")
+                if not limit.isdigit() or not offset.isdigit():
+                    raise SpotifyError("limit と offset は 0 以上の整数です")
+                return 200, client.playlist_items(_single(query, "playlist_id"), int(limit), int(offset))
         if method == "POST":
+            if path == "/playlists":
+                return 200, client.create_playlist(
+                    str(data.get("name", "")),
+                    description=str(data.get("description", "")),
+                    public=bool(data.get("public", False)),
+                )
+            if path == "/playlists/items":
+                position = data.get("position")
+                return 200, client.add_playlist_items(
+                    data.get("playlist_id"),  # type: ignore[arg-type]
+                    data.get("uris"),  # type: ignore[arg-type]
+                    position=int(position) if position is not None else None,
+                )
+            if path == "/playlists/items/remove":
+                snapshot_id = data.get("snapshot_id")
+                return 200, client.remove_playlist_items(
+                    data.get("playlist_id"),  # type: ignore[arg-type]
+                    data.get("uris"),  # type: ignore[arg-type]
+                    snapshot_id=str(snapshot_id) if snapshot_id else None,
+                )
             if path == "/auth/start":
                 return 200, {"authorize_url": client.start_auth(), "redirect_uri": client.config()["redirect_uri"]}
             if path == "/auth/complete":
@@ -125,6 +186,19 @@ def route(client: SpotifyClient, method: str, path: str, query: dict[str, list[s
             if path == "/volume":
                 client.set_volume(data.get("percent"), device_id)
                 return 200, {"ok": True}
+            if path == "/shuffle":
+                client.set_shuffle(data.get("state"), device_id)
+                return 200, {"ok": True}
+            if path == "/repeat":
+                client.set_repeat(data.get("state"), device_id)
+                return 200, {"ok": True}
+            if path == "/seek":
+                client.seek(data.get("position_ms"), device_id)
+                return 200, {"ok": True}
+            if path == "/library/save":
+                return 200, client.save_library(data.get("uris"))  # type: ignore[arg-type]
+            if path == "/library/remove":
+                return 200, client.remove_library(data.get("uris"))  # type: ignore[arg-type]
             if path == "/queue":
                 client.add_queue(str(data.get("uri", "")), device_id)
                 return 200, {"ok": True}
