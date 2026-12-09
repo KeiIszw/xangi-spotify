@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "xangi-spotify",
   "displayName": "xangi-spotify",
-  "description": "Lets xangi search Spotify and control playback through the Spotify Web API.",
+  "description": "Spotify Web API を使って、xangi から Spotify の検索や再生制御を行う拡張です。",
   "permissions": [
-    "call the Spotify Web API and Spotify Accounts service over HTTPS",
-    "store the Spotify OAuth token under <workspace>/.xangi-spotify/"
+    "HTTPS 経由で Spotify Web API および Spotify Accounts サービスへアクセスする",
+    "<workspace>/.xangi-spotify/ 配下に Spotify の OAuth トークンを保存する"
   ],
   "version": "0.2.1",
   "entrypoint": "scripts/xangi-extension",
